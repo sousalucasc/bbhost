@@ -8,7 +8,7 @@
 # third_party/upscaler_bridge/bin. Without them FSR 3, FSR 4, DLSS and frame
 # generation stay off and TAA (bbhost's own) still runs.
 #
-#   tools/fetch_upscalers.sh DIR        the five DLLs into DIR, their licences into DIR/licenses/
+#   tools/fetch_upscalers.sh DIR        the six DLLs into DIR, their licences into DIR/licenses/
 #   tools/fetch_upscalers.sh --sha256 FILE   the pinned SHA-256 of one of them (tools/check_release_bundle.sh)
 #   tools/fetch_upscalers.sh --files    their names
 #   UPSCALERS_CACHE=DIR (default build/upscalers)   where the downloads are kept
@@ -25,13 +25,14 @@ DLSS_REPO=NVIDIA/DLSS
 DLSS_DIR=lib/Windows_x86_64/rel
 BRIDGE=third_party/upscaler_bridge/bin/upscaler_bridge.dll
 
-files="amd_fidelityfx_loader_vk.dll amd_fidelityfx_upscaler_vk.dll amd_fidelityfx_framegeneration_vk.dll nvngx_dlss.dll upscaler_bridge.dll"
+files="amd_fidelityfx_loader_vk.dll amd_fidelityfx_upscaler_vk.dll amd_fidelityfx_framegeneration_vk.dll nvngx_dlss.dll nvngx_dlssg.dll upscaler_bridge.dll"
 pin() {
     case "$1" in
         amd_fidelityfx_loader_vk.dll) echo 38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9 ;;
         amd_fidelityfx_upscaler_vk.dll) echo 4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7 ;;
         amd_fidelityfx_framegeneration_vk.dll) echo d002dabff8c5e71eaa715fc99438cd4dc81230262a7897b16bc402efec3498b4 ;;
         nvngx_dlss.dll) echo d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e ;;
+        nvngx_dlssg.dll) echo 8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7 ;;
         upscaler_bridge.dll) echo 5bfc95dcd4c650ffe6f1030e9df5d152772b948f288d8df6e6ea9044586cd496 ;;
         *) return 1 ;;
     esac

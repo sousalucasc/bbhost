@@ -1964,6 +1964,7 @@ const bool g_present_pace = !present_env_off("BBHOST_PRESENT_PACE");
 // open) the grid is not locked.
 std::atomic<std::int64_t> g_vblank_us{0};      // steady clock
 std::atomic<std::int64_t> g_vblank_period_ns{0};  // averaged; 0 until measured
+std::atomic<std::uint64_t> g_vblank_count{0};     // the refreshes seen, for a rate over any stretch
 // The blanks seen coming further apart than the display's rate says (8% or
 // more, averaged): a FreeSync, G-Sync or VRR display waiting for frames.
 // Once seen it stays, for the run: V-Sync's On then acts as its Variable -
@@ -2059,6 +2060,7 @@ void vblank_watch() {
         }
         last_ns = t;
         g_vblank_us.store(t / 1000, std::memory_order_relaxed);
+        g_vblank_count.fetch_add(1, std::memory_order_relaxed);
     }
 }
 #endif
@@ -2839,7 +2841,7 @@ void present_show(Picture& pic) {
     }
     const auto t_gpu_done = std::chrono::steady_clock::now();
     present_step("pacing");
-    if (g_present_pace && (g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) && g_window)
+    if (g_window && (framegen_paces() || (g_present_pace && (g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR))))
         vblank_watch_start(SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
     // The display lock (host/display_lock.h): where it holds frames to slots the
     // presents' own pacer stands aside - the compositor shows each at its slot.
@@ -2847,7 +2849,7 @@ void present_show(Picture& pic) {
     const int dl_n = display_lock_refreshes();
     g_dl_refreshes.store(dl_n, std::memory_order_relaxed);
     g_held.showing = pic.later;
-    if (!dl_n) g_pacer.pace(g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR, framegen_active());
+    if (!dl_n && !framegen_paces()) g_pacer.pace(g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR, framegen_active());
     g_held.showing = false;
     const auto t_paced = std::chrono::steady_clock::now();
     // The present itself goes on this thread's own queue, with no lock: it can
@@ -3762,6 +3764,7 @@ std::atomic<bool> g_shell_started{false};
 std::atomic<float> g_desktop_hz_at_start{0.0f};
 }  // namespace
 
+std::uint64_t host_display_refreshes() { return g_vblank_count.load(std::memory_order_relaxed); }
 bool host_display_vrr_seen() { return g_vrr_seen.load(std::memory_order_relaxed); }
 
 float host_display_refresh_hz() {

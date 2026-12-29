@@ -1,3 +1,4 @@
+#include "host/framegen_dlss.h"
 #include "host/upscaler.h"
 
 #include "bbhost_version.h"
@@ -338,8 +339,9 @@ void upscaler_attach(VkInstance instance, VkPhysicalDevice phys, VkDevice device
     VkPhysicalDeviceMemoryProperties mp{};
     if (auto memory = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties")))
         memory(phys, &mp);
-    dd.get_device_proc_addr = ffx_memory::look_up(mp);
+    dd.get_device_proc_addr = dlssg::device_proc_addr(ffx_memory::look_up(mp));
     UpscalerCaps c;
+    std::unique_lock<std::mutex> ngx(dlssg::ngx_mutex());
     if (g_ub && g_ub->attach_device(g_ctx, &dd) != UB_OK) {
         host_log("upscaler: attach failed: %s", g_ub->last_error(g_ctx));
     } else if (g_ub) {
@@ -366,6 +368,8 @@ void upscaler_attach(VkInstance instance, VkPhysicalDevice phys, VkDevice device
 #endif
         }
     }
+    ngx.unlock();
+    if (g_attached) dlssg::attached(device);
 #if !defined(_WIN32)
     // FSR on Linux: bbhost's FidelityFX library, whatever the bridge says of FSR (its own FSR, should a bridge have one,
     // is not used: one FSR, the same everywhere on Linux).
@@ -612,7 +616,10 @@ bool upscaler_evaluate(VkCommandBuffer cb, const UpscaleCall& c) {
     d.camera_far = c.far_m;
     d.camera_fov_y = c.fov_y;
     d.dlss_preset = c.dlss_preset;  // a 1.0.0 bridge (no such field) reads its struct only as far as its own
-    if (r.api->evaluate(r.ctx, cb, &d) == UB_OK) return true;
+    {
+        std::lock_guard<std::mutex> ngx(dlssg::ngx_mutex());
+        if (r.api->evaluate(r.ctx, cb, &d) == UB_OK) return true;
+    }
     g_failed.store(true, std::memory_order_relaxed);
     host_log("upscaler: evaluate failed, the plain picture from now on: %s", r.api->last_error(r.ctx));
     return false;

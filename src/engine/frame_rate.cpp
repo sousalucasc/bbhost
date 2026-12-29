@@ -1742,7 +1742,7 @@ FgPace g_fg_pace = [] {
     return p;
 }();
 
-bool fg_generating() { return framegen_shown_per_frame() > 1.5f; }
+bool fg_generating() { return framegen_generating(); }
 
 // The upscaler's settings a held pace was learned under.
 std::uint64_t fg_settings_key() {
@@ -1757,7 +1757,10 @@ std::uint64_t fg_settings_key() {
 void fg_pace_note(std::uint64_t now_ns, std::uint64_t wait_ns, float cap) {
     FgPace& f = g_fg_pace;
     fg_pace::Pace& p = f.pace;
-    const bool pacing = f.on && cap > 0.0f && fg_generating() && !loading_screen_up();
+    // Not for DLSS's, which shows its pictures by a clock of its own and generates beside the game's frames, not behind
+    // them: there the cap alone paces. A held pace has a way down with none back - a slow moment's pace leaves the card
+    // idle, its clocks fall, the frames take longer, the pace follows (2026-12-29: an RTX 3080 at 780 MHz).
+    const bool pacing = f.on && cap > 0.0f && fg_generating() && !framegen_paces() && !loading_screen_up();
     const fg_pace::Step s = fg_pace::note(p, now_ns, wait_ns, cap, pacing, pacing ? fg_settings_key() : p.settings_key, f.headroom);
     if (s.kind == fg_pace::Step::LetGo) host_log("frame rate: frame generation's held pace %.1f fps let go", 1.0 / s.before);
     if (s.kind == fg_pace::Step::LetGoSettings)
@@ -1789,10 +1792,11 @@ float fg_cap_target() {
     const float t = pace_target_of_rate();
     const bool generating = t > 0.0f && g_fg_pace.on && fg_generating();
     const bool loading = loading_screen_up();
-    const float hz = generating && !loading ? host_display_refresh_hz() : 0.0f;
+    const float full_hz = generating && !loading ? host_display_refresh_hz() : 0.0f;
     // With variable refresh the display waits for the frame: no refresh to
     // divide - V-Sync's Variable, or its On on a display seen to do it.
     const bool vsync = host_settings_ref().vsync && !host_settings_ref().vrr && !host_display_vrr_seen();
+    const float hz = host_settings_ref().vsync && !vsync ? fg_pace::variable_hz(full_hz) : full_hz;
     const float cap = fg_pace::cap_s(t, generating, loading, hz, vsync);
     const bool on = generating && !loading && cap > t;
     if (on && !was)

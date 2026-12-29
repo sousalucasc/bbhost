@@ -708,9 +708,9 @@ Setting g_set[kSettingCount] = {
     // one this GPU cannot run) it takes the same depth and motion at the full
     // size (host/upscale_pass.cpp).
     {"frame_generation", "Frame generation", {"Off", "On"}, 0,
-     "AMD FidelityFX frame generation: a frame made between each two of the game's, from the 3D alone - "
+     "NVIDIA DLSS Frame Generation on a GeForce RTX card (the RTX 30 too), AMD FidelityFX's on others: a frame made between each two of the game's, from the 3D alone - "
      "the HUD and the menus are never interpolated. Works with any Upscaling choice, Off included, on any GPU. "
-     "While on, the game runs at most half your monitor's refresh rate and frame generation doubles it to the refresh rate (90 + 90 at 180 Hz): higher Frame rates are greyed out, and one set higher comes down to half as it turns on. Display-Limited runs the game at half the refresh rate and generates the frames between. Loading screens stay uncapped. Needs AMD's amd_fidelityfx_framegeneration_vk.dll and its loader beside bbhost.exe. Changes at once.",
+     "While on, the game runs at most half your monitor's refresh rate and frame generation doubles it to the refresh rate (90 + 90 at 180 Hz): higher Frame rates are greyed out, and one set higher comes down to half as it turns on. Display-Limited runs the game at half the refresh rate and generates the frames between. Loading screens stay uncapped. Needs nvngx_dlssg.dll beside bbhost.exe (AMD's: amd_fidelityfx_framegeneration_vk.dll and its loader). With V-Sync at Variable the two together stay just under the refresh rate (275 at 300 Hz), so that G-Sync or FreeSync goes on. Changes at once.",
      false},
     // Where the upscaler's motion for what moves of itself comes from
     // (host/upscale_pass.cpp): the game's motion blur velocity map, or the

@@ -212,6 +212,7 @@ add_executable(bbhost
   src/host/controls_page.cpp
   src/host/trophy_card.cpp
   src/host/framegen.cpp
+  src/host/framegen_dlss.cpp
   src/host/options.cpp
   src/host/updater.cpp
   src/host/discord_presence.cpp

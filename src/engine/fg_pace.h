@@ -69,6 +69,12 @@ inline float cap_s(float rate_s, bool generating, bool loading, float hz, bool v
     return std::max(rate_s, 2.0f / hz);
 }
 
+// The most a display with variable refresh is given to show: under its refresh
+// rate by hz / 3600 of it (275 at 300 Hz, 138 at 144), as NVIDIA's own limiter
+// takes. At the rate itself the next picture comes before the display can take
+// it, and G-Sync or FreeSync gives way to V-Sync or to tearing.
+inline float variable_hz(float hz) { return hz >= kLeastHz ? hz - hz * hz / 3600.0f : hz; }
+
 // The limiter's target: the cap's interval, or a held pace longer than it.
 inline float target_s(float cap, float held_s) { return cap > 0.0f && held_s > 0.0f ? std::max(cap, held_s) : cap; }
 

@@ -302,6 +302,9 @@ void gpu_bound_settles() {
 }  // namespace
 
 int main() {
+    // Variable refresh: under the display's most by hz / 3600 of it.
+    CHECK(std::fabs(fg_pace::variable_hz(300.0f) - 275.0f) < 0.01f && fg_pace::variable_hz(144.0f) < 139.0f);
+    CHECK(fg_pace::variable_hz(0.0f) == 0.0f);
     cap_sweep();
     display_limited();
     target();

@@ -53,6 +53,10 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
                                std::uint32_t family, std::uint32_t async_family, void* const fg_queues[3], VkSwapchainKHR* out);
 // Its swapchain is the presenter's now.
 bool framegen_active();
+// It paces its pictures itself (DLSS's, host/framegen_dlss.cpp): the presenter hands each frame over as it is drawn.
+bool framegen_paces();
+// Pictures are generated between the game's frames now.
+bool framegen_generating();
 // The frames presented into AMD's swapchain since it was made (0 without one).
 // The presenter does not end one before it has presented a few: twice its end
 // within a frame or two of its making never came back (AMD's destroy waiting

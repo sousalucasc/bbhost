@@ -7,6 +7,7 @@
 #include "engine/gx_resources.h"
 #include "engine/live_resolution.h"
 #include "engine/texture_mods.h"
+#include "host/framegen_dlss.h"
 #include "host/apu_memory.h"
 #include "host/copy_census.h"
 #include "host/draw_hooks.h"
@@ -6670,6 +6671,7 @@ bool start_locked() {
     dci.pQueueCreateInfos = qcis;
     dci.enabledExtensionCount = static_cast<std::uint32_t>(dext.size());
     dci.ppEnabledExtensionNames = dext.data();
+    dlssg::prepare(g.vendor_id);  // before NGX starts, with the bridge below
     VkResult dr = VK_SUCCESS;
     for (;;) {
         const VkDeviceCreateInfo* dci_use = upscaler_prepare_device(g.instance, g.phys, &dci);

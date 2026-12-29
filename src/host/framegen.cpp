@@ -1,4 +1,5 @@
 #include "host/framegen.h"
+#include "host/framegen_dlss.h"
 
 #include "core/config.h"
 #include "engine/loading.h"
@@ -6,6 +7,7 @@
 #include "host/ffx_memory.h"
 #include "host/gpu.h"
 #include "host/settings.h"
+#include "host/window.h"
 #include "log.h"
 
 #include "ffx_api.h"
@@ -37,6 +39,9 @@ PfnFfxDispatch g_dispatch = nullptr;
 ffxContext g_swap_ctx = nullptr;  // AMD's swapchain: the presenting thread's
 std::atomic<bool> g_swap_on{false};  // ...and whether there is one, for the others
 ffxContext g_fg_ctx = nullptr;    // frame generation
+std::atomic<bool> g_dlss_generating{false};
+bool g_dlss = false;              // the swapchain is host/framegen_dlss.h's, no context of AMD's made
+bool fg_ready() { return g_fg_ctx || g_dlss; }
 ffxQueryDescSwapchainReplacementFunctionsVK g_fns{};
 VkSwapchainKHR g_swapchain = VK_NULL_HANDLE;
 VkDevice g_device = VK_NULL_HANDLE;
@@ -277,7 +282,7 @@ bool make_sc_hudless_one() {
         g_sc_hudless_mem = VK_NULL_HANDLE;
         return false;
     }
-    if (g_sc_hdr) {
+    if (g_sc_hdr || g_dlss) {
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = g_sc_hudless;
         vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -353,7 +358,15 @@ VkQueueInfoFFXAPI queue_info(void* q, std::uint32_t family) {
 bool framegen_wanted() {
     // Live: the presenter asks each time it makes its swapchain, and a change
     // of the setting makes it again (host/options.cpp).
-    return host_settings().frame_generation && load();
+    // An NVIDIA card has DLSS's or none: AMD's never stands in for it.
+    if (!host_settings().frame_generation) return false;
+    if (!dlssg::chosen()) return load();
+    if (!dlssg::available()) {
+        static bool told = false;
+        if (!told) host_log("framegen: no DLSS Frame Generation (%s): every frame the game's own", dlssg::reason());
+        told = true;
+    }
+    return dlssg::available();
 }
 
 namespace {
@@ -408,6 +421,31 @@ void set_pacing() {
 bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoKHR& sci, VkQueue game_queue,
                                std::uint32_t family, std::uint32_t async_family, void* const fg_queues[3], VkSwapchainKHR* out) {
     if (!framegen_wanted() || !game_queue || !fg_queues[0] || !fg_queues[1] || !fg_queues[2]) return false;
+    if (dlssg::chosen()) {
+        VkSwapchainKHR dlss = VK_NULL_HANDLE;
+        if (!dlssg::create(phys, device, sci, family, async_family, static_cast<VkQueue>(fg_queues[2]), static_cast<VkQueue>(fg_queues[1]), &dlss)) return false;
+        g_dlss = true;
+        g_swapchain = dlss;
+        g_device = device;
+        g_phys = phys;
+        g_game_queue = game_queue;
+        g_families[0] = family;
+        g_families[1] = async_family;
+        g_sc_format = sci.imageFormat;
+        g_sc_extent = sci.imageExtent;
+        g_sc_hdr = sci.imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        g_max_render = {16384, 16384};
+        if (!make_sc_hudless()) host_log("framegen: no image for the HUD-less picture; frames are presented as they are");
+        g_shown_per_frame.store(0.0f, std::memory_order_relaxed);
+        g_count_ours = g_count_base = g_count_base60 = 0;
+        g_presents_made.store(0, std::memory_order_relaxed);
+        g_skip_frames = g_skip_none = g_skip_again = g_skip_inputs = 0;
+        g_generating_now = false;
+        g_ready_in_a_row = 0;
+        g_swap_on.store(true, std::memory_order_relaxed);
+        *out = dlss;
+        return true;
+    }
     // A swapchain format AMD's API has no name for (an HDR10 surface that
     // offers only A2R10G10B10): the presenter's own swapchain, every frame the
     // game's, rather than contexts made for an unknown format.
@@ -518,6 +556,10 @@ bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkS
     return true;
 }
 
+bool framegen_generating() { return framegen_paces() ? g_dlss_generating.load(std::memory_order_relaxed) : framegen_shown_per_frame() > 1.5f; }
+
+bool framegen_paces() { return framegen_active() && g_dlss; }
+
 bool framegen_active() { return g_swap_on.load(std::memory_order_relaxed); }
 
 std::uint64_t framegen_presents() { return framegen_active() ? g_presents_made.load(std::memory_order_relaxed) : 0; }
@@ -533,11 +575,13 @@ const char* framegen_in_call(double& seconds) {
 float framegen_shown_per_frame() { return framegen_active() ? g_shown_per_frame.load(std::memory_order_relaxed) : 1.0f; }  // 0: not measured yet
 
 VkResult framegen_get_images(VkDevice device, VkSwapchainKHR swapchain, std::uint32_t* count, VkImage* images) {
+    if (g_dlss) return dlssg::get_images(count, images);
     return g_fns.pOutGetSwapchainImagesKHR(device, swapchain, count, images);
 }
 
 VkResult framegen_acquire(VkDevice device, VkSwapchainKHR swapchain, std::uint64_t timeout, VkSemaphore sem, VkFence fence,
                           std::uint32_t* index) {
+    if (g_dlss) return swapchain ? dlssg::acquire(timeout, sem, fence, index) : VK_ERROR_OUT_OF_DATE_KHR;
     // No swapchain of AMD's (one that failed to be made): out of date, so the
     // presenter makes one rather than AMD's function reading a gone one.
     if (!g_swap_ctx || !swapchain || !g_fns.pOutAcquireNextImageKHR) return VK_ERROR_OUT_OF_DATE_KHR;
@@ -545,6 +589,10 @@ VkResult framegen_acquire(VkDevice device, VkSwapchainKHR swapchain, std::uint64
 }
 
 void framegen_set_hdr_metadata(VkDevice device, VkSwapchainKHR swapchain, const VkHdrMetadataEXT* metadata) {
+    if (g_dlss) {
+        if (swapchain && swapchain == g_swapchain && metadata) dlssg::set_hdr_metadata(metadata);
+        return;
+    }
     if (!g_swap_ctx || !swapchain || swapchain != g_swapchain || !metadata) return;
     if (!g_fns.pOutSetHdrMetadataEXT) {
         static bool told = false;
@@ -559,7 +607,55 @@ void framegen_set_hdr_metadata(VkDevice device, VkSwapchainKHR swapchain, const 
     told = true;
 }
 
+namespace {
+// A present with DLSS's: generated after for a frame with its inputs and its
+// HUD-less picture, outside loading screens, from the third such frame in a
+// row (the first has no frame before it to go between).
+VkResult present_dlss(const VkPresentInfoKHR* info) {
+    const bool ready = g_present_ready && !loading_screen_up();
+    g_ready_in_a_row = ready ? std::min(g_ready_in_a_row + 1, 3) : 0;
+    const bool on = g_ready_in_a_row >= 3;
+    const bool fresh = on && !g_generating_now;
+    g_dlss_generating.store(on, std::memory_order_relaxed);
+    if (on != g_generating_now) {
+        g_generating_now = on;
+        static int said = 0;
+        if (said++ < 24)
+            host_log("framegen: DLSS: generation %s at flip %llu, frame %llu", on ? "on" : "off", static_cast<unsigned long long>(hle_video_flip_count()),
+                     static_cast<unsigned long long>(g_present_id));
+    }
+    VkResult r;
+    {
+        const AmdCall in("presenting (DLSS Frame Generation)");
+        r = dlssg::present(info, g_present_id, on, fresh, g_sc_hudless, g_sc_hudless_view);
+    }
+    g_present_ready = false;
+    g_presents_made.fetch_add(1, std::memory_order_relaxed);
+    const std::uint64_t shown = dlssg::shown();
+    if (++g_count_ours % 60 == 0) {
+        if (g_count_base60 && shown > g_count_base60)
+            g_shown_per_frame.store(static_cast<float>(shown - g_count_base60) / 60.0f, std::memory_order_relaxed);
+        g_count_base60 = shown ? shown : 1;
+    }
+    if (g_count_ours % 600 == 0) {
+        static std::uint64_t blanks = 0;
+        static std::chrono::steady_clock::time_point since{};
+        const auto now = std::chrono::steady_clock::now();
+        const std::uint64_t seen = host_display_refreshes();
+        const double s = std::chrono::duration<double>(now - since).count();
+        host_log("framegen: DLSS: %llu pictures shown for the last 600 of the game's frames: %.1f a second for %.1f, the display at %.1f refreshes a second",
+                 static_cast<unsigned long long>(shown - g_count_base), static_cast<double>(shown - g_count_base) / s, 600.0 / s,
+                 static_cast<double>(seen - blanks) / s);
+        blanks = seen;
+        since = now;
+        g_count_base = shown;
+    }
+    return r;
+}
+}  // namespace
+
 VkResult framegen_present(VkQueue queue, const VkPresentInfoKHR* info) {
+    if (g_dlss) return present_dlss(info);
     if (g_fg_ctx) {
         // Generated only for a flip with its prepare and its HUD-less picture:
         // AMD takes the UI out of the frame against that picture and puts it
@@ -720,7 +816,7 @@ bool fits(const FramegenInputs& in) { return in.render_w <= g_max_render.width &
 }  // namespace
 
 bool framegen_note_inputs(std::uint64_t id, const FramegenInputs& in) {
-    if (!g_fg_ctx || !in.depth || !in.motion) return false;
+    if (!fg_ready() || !in.depth || !in.motion) return false;
     if (!fits(in)) {
         // A Resolution raised past the context's size since it was made: no
         // generation until the swapchain is made again.
@@ -763,7 +859,7 @@ namespace {
 // the flip goes without generation.
 bool take_hudless(std::uint64_t display_va, Hudless& h) {
     g_present_ready = false;
-    if (!g_fg_ctx || !g_sc_hudless) return false;
+    if (!fg_ready() || !g_sc_hudless) return false;
     bool inputs = false;
     {
         std::lock_guard<std::mutex> lk(g_hudless_mu);
@@ -821,6 +917,10 @@ bool take_hudless(std::uint64_t display_va, Hudless& h) {
 // this command buffer, behind theirs on the same queue.
 void record_prepare(VkCommandBuffer cmd) {
     const FramegenInputs& in = g_present_inputs;
+    if (g_dlss) {
+        g_present_ready = dlssg::record_inputs(cmd, in);
+        return;
+    }
     ffxDispatchDescFrameGenerationPrepareV2 p{};
     p.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
     p.frameID = g_present_id;
@@ -917,7 +1017,7 @@ void framegen_frame(VkCommandBuffer cmd, std::uint64_t display_va, VkOffset2D ds
 bool framegen_frame_begin(VkCommandBuffer cmd, std::uint64_t display_va, std::uint32_t src_x, std::uint32_t src_y, std::uint32_t src_w,
                           std::uint32_t src_h, FramegenHudless& out) {
     g_present_ready = false;
-    if (!g_sc_hudless_view) return false;  // an SDR swapchain's picture is blitted (framegen_frame)
+    if (!g_sc_hudless_view || !g_sc_hdr) return false;  // an SDR swapchain's picture is blitted (framegen_frame)
     // BBHOST_FG_HDR=0: no HUD-less picture for an HDR frame, so none is one to
     // generate after - every frame the game's, as before this was drawn (the
     // A/B for a generated HDR frame that looks wrong).
@@ -984,8 +1084,18 @@ void framegen_frame_end(VkCommandBuffer cmd) {
 }
 
 void framegen_destroy_swapchain(VkDevice device) {
-    if (!g_swap_ctx) return;
-    {
+    if (!g_swap_ctx && !g_dlss) return;
+    if (g_dlss) {
+        const AmdCall in("ending DLSS Frame Generation's swapchain");
+        dlssg::destroy();
+        g_dlss = false;
+        g_generating_now = g_present_ready = false;
+        g_dlss_generating.store(false, std::memory_order_relaxed);
+        g_swap_on.store(false, std::memory_order_relaxed);
+        // The HUD-less pictures, below, are written on the game's queue.
+        const DrainLock drain(true);
+        if (g_game_queue) vkQueueWaitIdle(g_game_queue);
+    } else {
         // AMD's swapchain's end drains the device (destroySwapchain ->
         // waitForPresents) before it stops its threads: the game's submissions
         // held off meanwhile (g_queue_lock; what it waits for is submitted, as
@@ -1039,5 +1149,5 @@ void framegen_destroy_swapchain(VkDevice device) {
     g_sc_hudless_view = VK_NULL_HANDLE;
     g_sc_hudless = VK_NULL_HANDLE;
     g_sc_hudless_mem = VK_NULL_HANDLE;
-    host_log("framegen: AMD's swapchain gone");
+    host_log("framegen: its swapchain gone");
 }
