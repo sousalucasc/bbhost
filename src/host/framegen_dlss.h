@@ -40,6 +40,8 @@ void prepare(std::uint32_t vendor);
 // The device's look-up to hand to the bridge, `next` with the runtime's
 // networks seen as they are made (an RTX 30's); `next` itself otherwise.
 PFN_vkGetDeviceProcAddr device_proc_addr(PFN_vkGetDeviceProcAddr next);
+// The device has VK_NV_present_metering on.
+void metering_on();
 // After the bridge has attached: whether NGX offers the feature here.
 void attached(VkDevice device);
 // An NVIDIA card: frame generation is DLSS's or none (never AMD's in its place).
@@ -53,7 +55,7 @@ const char* reason();
 std::mutex& ngx_mutex();
 
 bool create(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoKHR& sci, std::uint32_t family, std::uint32_t eval_family,
-            VkQueue eval_queue, VkQueue show_queue, VkSwapchainKHR* out);
+            std::uint32_t show_family, VkQueue eval_queue, VkQueue show_queue, VkSwapchainKHR* out);
 void destroy();
 VkResult get_images(std::uint32_t* count, VkImage* images);
 VkResult acquire(std::uint64_t timeout_ns, VkSemaphore sem, VkFence fence, std::uint32_t* index);
@@ -66,5 +68,8 @@ bool record_inputs(VkCommandBuffer cmd, const FramegenInputs& in);
 VkResult present(const VkPresentInfoKHR* info, std::uint64_t id, bool generate, bool reset, VkImage hudless, VkImageView hudless_view);
 // Pictures handed to the display since the swapchain was made.
 std::uint64_t shown();
+// A line of its figures: in the log, and in <data>/bbhost/framegen.txt, this
+// run's alone, since a player's log is off. A few a minute, 500 at most.
+void note(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 }  // namespace dlssg

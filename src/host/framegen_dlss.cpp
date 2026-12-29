@@ -3,8 +3,10 @@
 #if defined(_WIN32)
 
 #include "core/config.h"
+#include "host/framegen_clock.h"
 #include "core/portable.h"
 #include "hle/fs.h"
+#include "host/window.h"
 #include "log.h"
 
 #include <windows.h>
@@ -14,6 +16,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -78,6 +82,7 @@ struct Ngx {
 
 bool g_chosen = false, g_available = false;
 std::string g_reason = "not looked for yet";
+bool g_metering = false;  // VK_NV_present_metering
 bool g_make_networks = false;  // an RTX 30: its networks are made here
 
 // ---- An RTX 30's networks ---------------------------------------------------
@@ -317,8 +322,8 @@ bool open_for_ampere(HMODULE runtime) {
 
 // ---- The swapchain and its pictures -----------------------------------------
 
-constexpr std::uint32_t kFrames = 4;   // images the presenter draws into in turn: one drawn, one waiting, two shown
-constexpr std::uint32_t kInputs = 6;   // depth and motion pairs
+constexpr std::uint32_t kFrames = 6;   // images the presenter draws into in turn: up to four on their way through the card, two shown
+constexpr std::uint32_t kInputs = 8;   // depth and motion pairs
 constexpr std::uint32_t kShows = 6;    // pictures on their way to the display
 
 struct Image {
@@ -535,6 +540,8 @@ unsigned evaluate(Frame& f, const Pair& pair, VkImage hudless, VkImageView hudle
 // The showing thread's time, for its line every 600 frames (ms).
 struct Spent {
     double generation = 0, image = 0, queue = 0, present = 0, copies = 0;
+    unsigned refused = 0, feedback = 0;  // the driver's spacing
+    unsigned unready = 0;  // pictures whose copy had not run at their time
 } g_spent;
 struct Timed {
     explicit Timed(double& to) : to_(to) {}
@@ -552,9 +559,19 @@ void until(Clock::time_point t) {
     while (Clock::now() < t) YieldProcessor();
 }
 
-// One picture to the display. The showing thread's.
-VkResult show(const Image& picture) {
-    Show& s = g_shows[g_show_at];
+// A picture on its way to the display, in two steps, the showing thread's:
+// copied into an image of the swapchain as soon as it is there, and presented
+// at its time with nothing left for the card to do. Copied at its time, the
+// copy ran when the card came to it - behind the game's own work for one
+// picture of each two, which so stayed 5.1 and 3.2 ms on the screen in turn
+// at 120 frames a second (a monitor's own counter: 196 Hz, not 240).
+struct Ready {
+    bool on = false;
+    std::uint32_t image = 0, at = 0;
+};
+VkResult copy_ahead(const Image& picture, Ready& ready) {
+    const std::uint32_t at = g_show_at;
+    Show& s = g_shows[at];
     g_show_at = (g_show_at + 1) % kShows;
     if (s.pending) {
         const Timed timed(g_spent.copies);
@@ -592,38 +609,104 @@ VkResult show(const Image& picture) {
         if (const VkResult q = vkQueueSubmit(g_show_queue, 1, &si, s.fence); q != VK_SUCCESS) return q;
     }
     s.pending = true;
+    ready = {true, idx, at};
+    return r;
+}
+VkResult show(const Ready& ready, bool batch = false) {
+    if (!ready.on) return VK_SUCCESS;
+    if (vkGetFenceStatus(g_device, g_shows[ready.at].fence) == VK_NOT_READY) ++g_spent.unready;
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &g_drawn_sems[idx];
+    pi.pWaitSemaphores = &g_drawn_sems[ready.image];
     pi.swapchainCount = 1;
     pi.pSwapchains = &g_swapchain;
-    pi.pImageIndices = &idx;
+    pi.pImageIndices = &ready.image;
+#if defined(VK_NV_present_metering)
+    // This one and the next are a frame's two: the driver spaces them evenly.
+    VkSetPresentConfigNV meter{VK_STRUCTURE_TYPE_SET_PRESENT_CONFIG_NV};
+    meter.numFramesPerBatch = 2;
+    if (batch) pi.pNext = &meter;
+#endif
     const Timed timed(g_spent.present);
-    r = vkQueuePresentKHR(g_show_queue, &pi);
+    const VkResult r = vkQueuePresentKHR(g_show_queue, &pi);
+#if defined(VK_NV_present_metering)
+    if (batch) g_spent.refused += meter.presentConfigFeedback != 0, g_spent.feedback = meter.presentConfigFeedback;
+#endif
     g_shown.fetch_add(1, std::memory_order_relaxed);
     return r;
 }
 
-// The frames' pictures in turn: a generated one once the GPU has it, no
-// sooner than half a frame after the game's picture before it, and the game's
-// own half a frame after that. A frame's length is the game's: the time between
-// two of its frames as they came over how many it made meanwhile (their
-// numbers), since the presenter leaves frames out when this thread is late -
-// by the time between presents alone each delay here made the next one longer
-// (2026-12-29: 148 frames a second shown as 40). Taken 2% short, and no wait
-// at all with another frame waiting, so that it always catches up.
+// The frames' pictures in turn, on an even grid of half frames
+// (host/framegen_clock.h): a generated one once the GPU has it, the game's own
+// half a frame after it. A frame's length is the game's: the time between two
+// of its frames as they came over how many it made meanwhile (their numbers),
+// since the presenter leaves frames out when this thread is late - by the time
+// between presents alone each delay here made the next one longer (2026-12-29:
+// 148 frames a second shown as 40).
+// How a frame's two pictures are spaced: kClock, by this thread's clock alone;
+// kDriver, handed over together, the driver spacing them (present metering, as
+// NVIDIA's own frame generation does); kBoth, the driver told and the clock
+// kept; kSeen, by the clock with each kind's own delay from its present to the
+// display's refresh, as seen, taken off. BBHOST_DLSSG_SPACING=0..3, or `turns`:
+// one after the other, five seconds each, to compare.
+enum Spacing { kClock, kDriver, kBoth, kSeen, kSpacings };
+const char* const kSpacingName[kSpacings] = {"clock", "driver", "driver+clock", "as seen"};
+
 void showing() {
     host_thread_set_name("bb-dlssg-show");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    double frame_s = 0.0;
-    Clock::time_point last_at{}, last_shown{};
+    framegen_clock::Clock clock;
+    const Clock::time_point zero = Clock::now() - std::chrono::seconds(1);
+    const auto seconds = [zero](Clock::time_point t) { return std::chrono::duration<double>(t - zero).count(); };
+    const auto point = [zero](double t) { return zero + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(t)); };
+    // How evenly the pictures went up: between two, off half a frame (ms).
+    double uneven = 0.0, uneven_most = 0.0;
+    std::uint64_t pairs = 0;
+    Clock::time_point went{};
+    const auto up = [&](bool even) {
+        const Clock::time_point now = Clock::now();
+        if (even && went != Clock::time_point{}) {
+            const double off = std::abs(std::chrono::duration<double, std::milli>(now - went).count() - clock.half() * 1e3);
+            uneven += off * off;
+            uneven_most = std::max(uneven_most, off);
+            ++pairs;
+        }
+        went = now;
+    };
+    const char* const asked = std::getenv("BBHOST_DLSSG_SPACING");
+    const bool turns = asked && !std::strcmp(asked, "turns");
+    int spacing = turns ? 0 : asked && asked[0] >= '0' && asked[0] <= '3' ? asked[0] - '0' : g_metering ? kDriver : kSeen;
+    // From a picture's present to the refresh that showed it (ms), the
+    // generated ones' and the game's: mean and mean distance from it.
+    struct Delay {
+        double mean = 0.0, off = 0.0;
+        void add(double ms) {
+            mean += (ms - mean) * (mean == 0.0 ? 1.0 : 0.02);
+            off += (std::abs(ms - mean) - off) * 0.02;
+        }
+    } delay[2];
+    int last_kind = -1;
+    Clock::time_point last_present{};
+    // Before a present: the last picture's refresh has come by now.
+    const auto see = [&] {
+        const std::int64_t v = host_display_last_refresh_us();
+        const auto p = std::chrono::duration_cast<std::chrono::microseconds>(last_present.time_since_epoch()).count();
+        if (last_kind >= 0 && v > p && v - p < 8000) delay[last_kind].add(static_cast<double>(v - p) * 1e-3);
+    };
     std::uint64_t last_id = 0;
     std::uint64_t late = 0, items = 0;
     double held = 0.0, held_most = 0.0;  // from the present to the game's own picture on its way to the display, ms
     std::uint32_t before = kFrames;  // the frame shown last, its images still read by their copies
+    // Whether the next frame's generation has run too: this thread is a whole
+    // frame late, not the card.
     const auto behind = [] {
-        std::lock_guard<std::mutex> lk(g_mu);
-        return !g_queue.empty();
+        std::uint64_t next = 0, done = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (g_queue.empty()) return false;
+            next = g_queue.front().value;
+        }
+        return vkGetSemaphoreCounterValue(g_device, g_timeline, &done) == VK_SUCCESS && done >= next;
     };
     for (;;) {
         Item item;
@@ -648,38 +731,52 @@ void showing() {
             before = kFrames;
         }
         const std::uint64_t made = item.id > last_id ? item.id - last_id : 1;
-        const double came = std::chrono::duration<double>(item.at - last_at).count() / static_cast<double>(made);
-        last_at = item.at;
         last_id = item.id;
-        if (came > 0.0 && came < 0.1) frame_s = frame_s > 0.0 ? frame_s + (came - frame_s) * 0.125 : came;
-        const auto half = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::min(frame_s, 0.05) * 0.49));
+        clock.came(seconds(item.at), made);
+        const double frame_s = clock.frame();
         VkResult r;
+        bool waited = false;
         {
             const Timed timed(g_spent.generation);
+            std::uint64_t done = 0;
+            waited = vkGetSemaphoreCounterValue(g_device, g_timeline, &done) == VK_SUCCESS && done < item.value;
             r = wait_value(item.value) ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
         }
         Frame& f = g_frames[item.frame];
-        // A generated picture come a frame and a half after its present, the next
-        // frame here already, is left out: the game's own goes up at once.
-        if (item.generated && std::chrono::duration<double>(Clock::now() - item.at).count() > frame_s * 1.5 && behind()) {
+        // With the next frame's ready as well, this one's generated picture is
+        // left out: the game's own goes up at once.
+        if (item.generated && behind()) {
             item.generated = false;
             ++late;
         }
+        const auto fine = [](VkResult v) { return v == VK_SUCCESS || v == VK_SUBOPTIMAL_KHR; };
+        Ready made_picture, own_picture;
         if (r == VK_SUCCESS && item.generated) {
-            // On a grid of half frames, the pictures' own times: what one is
-            // late by is not added to the next.
-            const Clock::time_point now = Clock::now();
-            Clock::time_point due = last_shown + half;
-            if (due < now || due > now + half) due = now;
-            until(due);
-            r = show(f.made);
-            last_shown = due + half;
-            if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) until(last_shown);
+            const double at = clock.show(seconds(Clock::now()), waited);
+            r = copy_ahead(f.made, made_picture);
+            const VkResult own = fine(r) ? copy_ahead(f.drawn, own_picture) : r;
+            until(point(at));
+            up(true);
+            see();
+            last_kind = 0;
+            last_present = Clock::now();
+            const VkResult first = show(made_picture, g_metering && own_picture.on && (spacing == kDriver || spacing == kBoth));
+            if (own_picture.on && spacing != kDriver) {
+                const double by = spacing == kSeen ? std::clamp((delay[0].mean - delay[1].mean) * 1e-3, -clock.half() * 0.4, clock.half() * 0.4) : 0.0;
+                until(point(at + clock.half() + by));
+            }
+            r = !fine(own) ? own : first;
         } else {
-            last_shown = Clock::now();
+            clock.skipped();
+            if (r == VK_SUCCESS) r = copy_ahead(f.drawn, own_picture);
         }
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
-            r = show(f.drawn);
+        if (own_picture.on) {
+            up(item.generated);
+            if (!item.generated || spacing != kDriver) see();
+            last_kind = item.generated ? 1 : -1;
+            last_present = Clock::now();
+            const VkResult last = show(own_picture);
+            if (fine(r)) r = last;
         }
         if (r != VK_SUCCESS) g_result.store(r, std::memory_order_relaxed);
         before = item.frame;
@@ -687,11 +784,19 @@ void showing() {
         held += ms;
         held_most = std::max(held_most, ms);
         if (++items % 600 == 0) {
-            host_log("framegen: DLSS: the game's frames held %.2f ms on average (%.1f at most), %llu generated pictures of the last 600 left out as "
+            note("spacing \"%s\": the display %.2f ms off even; to its refresh a generated picture %.2f ms (%.2f off), the game's %.2f (%.2f off); "
+                 "the driver refused %u, last answer %u",
+                 kSpacingName[spacing], host_display_refresh_off_ms(), delay[0].mean, delay[0].off, delay[1].mean, delay[1].off, g_spent.refused,
+                 g_spent.feedback);
+            if (turns) spacing = (spacing + 1) % kSpacings, delay[0] = delay[1] = Delay{};
+            note("the game's frames held %.2f ms on average (%.1f at most), %llu generated pictures of the last 600 left out as "
                      "late; a frame of %.2f ms; a frame's waits: its generation %.2f, an image of the display's %.2f, submits %.2f, presents %.2f, "
-                     "copies %.2f ms",
+                     "copies %.2f ms; the pictures %.3f ms off even (%.2f at most), %u not copied by their time",
                      held / 600.0, held_most, static_cast<unsigned long long>(late), frame_s * 1e3, g_spent.generation / 600.0, g_spent.image / 600.0,
-                     g_spent.queue / 600.0, g_spent.present / 600.0, g_spent.copies / 600.0);
+                     g_spent.queue / 600.0, g_spent.present / 600.0, g_spent.copies / 600.0,
+                     pairs ? std::sqrt(uneven / static_cast<double>(pairs)) : 0.0, uneven_most, g_spent.unready);
+            uneven = uneven_most = 0.0;
+            pairs = 0;
             g_spent = Spent{};
             held = held_most = 0.0;
             late = 0;
@@ -746,7 +851,35 @@ std::mutex& ngx_mutex() {
     return mu;
 }
 
+void note(const char* fmt, ...) {
+    char line[700];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    host_log("framegen: DLSS: %s", line);
+    static std::mutex mu;
+    static std::FILE* file = nullptr;
+    static int lines = 0;
+    std::lock_guard<std::mutex> lk(mu);
+    if (lines++ >= 500) return;
+    if (lines == 1) {
+        const std::filesystem::path p = std::filesystem::path(hle_fs_data_root() ? hle_fs_data_root() : ".") / "bbhost" / "framegen.txt";
+        file = _wfopen(p.wstring().c_str(), L"w");
+    }
+    if (!file) return;
+    static const Clock::time_point from = Clock::now();
+    std::fprintf(file, "%7.1f %s%s\n", std::chrono::duration<double>(Clock::now() - from).count(), line,
+                 GetForegroundWindow() && [] {
+                     DWORD pid = 0;
+                     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+                     return pid == GetCurrentProcessId();
+                 }() ? "" : " [not in front]");
+    std::fflush(file);
+}
+
 bool chosen() { return g_chosen; }
+void metering_on() { g_metering = true; }
 bool available() { return g_available; }
 const char* reason() { return g_available ? "" : g_reason.c_str(); }
 
@@ -817,7 +950,7 @@ void attached(VkDevice) {
 }
 
 bool create(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoKHR& sci, std::uint32_t family, std::uint32_t eval_family,
-            VkQueue eval_queue, VkQueue show_queue, VkSwapchainKHR* out) {
+            std::uint32_t show_family, VkQueue eval_queue, VkQueue show_queue, VkSwapchainKHR* out) {
     if (!g_available || !eval_queue || !show_queue) return false;
     g_phys = phys;
     g_device = device;
@@ -832,10 +965,14 @@ bool create(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoK
         host_log("framegen: DLSS: none on an scRGB swapchain; HDR10 has it");
         return false;
     }
-    // As the presenter's own, its number of images too: one more is one more
-    // picture between the player's hand and the screen.
+    // As the presenter's own but for two images more: both pictures of a frame
+    // are copied ahead of their time. They go up by the clock, so the images
+    // are no longer way to the screen.
     VkSwapchainCreateInfoKHR use = sci;
     use.oldSwapchain = VK_NULL_HANDLE;
+    VkSurfaceCapabilitiesKHR caps{};
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, sci.surface, &caps);
+    use.minImageCount = std::max(use.minImageCount, caps.maxImageCount ? std::min(use.minImageCount + 2, caps.maxImageCount) : use.minImageCount + 2);
     if (vkCreateSwapchainKHR(device, &use, nullptr, &g_swapchain) != VK_SUCCESS) {
         g_swapchain = VK_NULL_HANDLE;
         return false;
@@ -853,7 +990,7 @@ bool create(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoK
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = eval_family;
     bool ok = vkCreateSemaphore(device, &tli, nullptr, &g_timeline) == VK_SUCCESS && vkCreateCommandPool(device, &pci, nullptr, &g_eval_pool) == VK_SUCCESS;
-    pci.queueFamilyIndex = family;
+    pci.queueFamilyIndex = show_family;
     ok = ok && vkCreateCommandPool(device, &pci, nullptr, &g_show_pool) == VK_SUCCESS;
     g_value = 0;
     g_drawn_sems.assign(n, VK_NULL_HANDLE);
@@ -884,8 +1021,8 @@ bool create(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoK
     }
     g_thread = std::thread(showing);
     *out = g_swapchain;
-    host_log("framegen: DLSS: the swapchain is the presenter's own kind, %ux%u, %u images; the generation on a queue of family %u%s", g_extent.width,
-             g_extent.height, n, eval_family, eval_family != family ? ", beside the game's frames" : "");
+    host_log("framegen: DLSS: the swapchain is the presenter's own kind, %ux%u, %u images; the generation on a queue of family %u%s, the pictures shown from one of family %u", g_extent.width,
+             g_extent.height, n, eval_family, eval_family != family ? ", beside the game's frames" : "", show_family);
     return true;
 }
 
@@ -956,6 +1093,9 @@ VkResult acquire(std::uint64_t timeout_ns, VkSemaphore sem, VkFence fence, std::
         if (at >= kFrames) return VK_TIMEOUT;
         g_frames[at].busy = true;
     }
+    *index = at;
+    const bool suboptimal = g_result.exchange(VK_SUCCESS, std::memory_order_relaxed) == VK_SUBOPTIMAL_KHR;
+    if (!sem && !fence) return suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;  // free already: its copies have run
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.signalSemaphoreCount = sem ? 1 : 0;
     si.pSignalSemaphores = &sem;
@@ -964,8 +1104,7 @@ VkResult acquire(std::uint64_t timeout_ns, VkSemaphore sem, VkFence fence, std::
         g_frames[at].busy = false;
         return r;
     }
-    *index = at;
-    return g_result.exchange(VK_SUCCESS, std::memory_order_relaxed) == VK_SUBOPTIMAL_KHR ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
+    return suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
 }
 
 void set_hdr_metadata(const VkHdrMetadataEXT* metadata) {
@@ -1067,7 +1206,7 @@ std::mutex& ngx_mutex() {
     static std::mutex mu;
     return mu;
 }
-bool create(VkPhysicalDevice, VkDevice, const VkSwapchainCreateInfoKHR&, std::uint32_t, std::uint32_t, VkQueue, VkQueue, VkSwapchainKHR*) {
+bool create(VkPhysicalDevice, VkDevice, const VkSwapchainCreateInfoKHR&, std::uint32_t, std::uint32_t, std::uint32_t, VkQueue, VkQueue, VkSwapchainKHR*) {
     return false;
 }
 void destroy() {}
@@ -1077,6 +1216,8 @@ void set_hdr_metadata(const VkHdrMetadataEXT*) {}
 bool record_inputs(VkCommandBuffer, const FramegenInputs&) { return false; }
 VkResult present(const VkPresentInfoKHR*, std::uint64_t, bool, bool, VkImage, VkImageView) { return VK_ERROR_UNKNOWN; }
 std::uint64_t shown() { return 0; }
+void note(const char*, ...) {}
+void metering_on() {}
 }  // namespace dlssg
 
 #endif

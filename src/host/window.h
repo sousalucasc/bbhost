@@ -311,6 +311,10 @@ bool host_display_vrr_seen();
 // The display's refreshes since the presenter began to watch them (Windows; V-Sync's modes): over a stretch of time,
 // the rate a display with variable refresh really runs at.
 std::uint64_t host_display_refreshes();
+// How far those are from evenly apart, on average (ms).
+double host_display_refresh_off_ms();
+// When the last one was (the steady clock, us; 0: not watched).
+std::int64_t host_display_last_refresh_us();
 // The steady-clock time, in nanoseconds, at which the presenting thread last
 // finished a present, and a counter of finished presents. With V-Sync on the
 // present returns on the display's own vblank, which is the phase the flip

@@ -195,7 +195,7 @@ struct ScHudless {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
 };
-constexpr std::uint32_t kScHudlessMax = 4;
+constexpr std::uint32_t kScHudlessMax = 6;  // (six for DLSS's, whose frames can be four under way)
 ScHudless g_sc_ring[kScHudlessMax];
 std::uint32_t g_sc_ring_count = 0, g_sc_ring_at = 0;
 std::uint64_t g_present_id = 0;
@@ -308,10 +308,10 @@ bool make_sc_hudless() {
         const char* e = std::getenv("BBHOST_FG_HUDLESS_IMAGES");
         const int n = e && *e ? std::atoi(e) : 3;
         if (e && *e) host_log("framegen: BBHOST_FG_HUDLESS_IMAGES=%s - %d HUD-less image(s) at the swapchain's size", e, std::clamp(n, 1, 4));
-        return static_cast<std::uint32_t>(std::clamp(n, 1, static_cast<int>(kScHudlessMax)));
+        return static_cast<std::uint32_t>(std::clamp(n, 1, 4));
     }();
     g_sc_ring_count = g_sc_ring_at = 0;
-    for (std::uint32_t i = 0; i < want; ++i) {
+    for (std::uint32_t i = 0; i < (g_dlss ? kScHudlessMax : want); ++i) {
         g_sc_hudless = VK_NULL_HANDLE;
         g_sc_hudless_mem = VK_NULL_HANDLE;
         g_sc_hudless_view = VK_NULL_HANDLE;
@@ -419,11 +419,18 @@ void set_pacing() {
 }  // namespace
 
 bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoKHR& sci, VkQueue game_queue,
-                               std::uint32_t family, std::uint32_t async_family, void* const fg_queues[3], VkSwapchainKHR* out) {
+                               std::uint32_t family, std::uint32_t async_family, void* const fg_queues[4], VkSwapchainKHR* out) {
     if (!framegen_wanted() || !game_queue || !fg_queues[0] || !fg_queues[1] || !fg_queues[2]) return false;
     if (dlssg::chosen()) {
         VkSwapchainKHR dlss = VK_NULL_HANDLE;
-        if (!dlssg::create(phys, device, sci, family, async_family, static_cast<VkQueue>(fg_queues[2]), static_cast<VkQueue>(fg_queues[1]), &dlss)) return false;
+        // Shown from a compute queue too where the surface takes it: on the
+        // graphics one a picture's copy waited for the game's work there, one
+        // of each two longer than the other.
+        VkBool32 can = VK_FALSE;
+        if (fg_queues[3]) vkGetPhysicalDeviceSurfaceSupportKHR(phys, async_family, sci.surface, &can);
+        if (!dlssg::create(phys, device, sci, family, async_family, can ? async_family : family, static_cast<VkQueue>(fg_queues[2]),
+                           static_cast<VkQueue>(can ? fg_queues[3] : fg_queues[1]), &dlss))
+            return false;
         g_dlss = true;
         g_swapchain = dlss;
         g_device = device;
@@ -621,7 +628,7 @@ VkResult present_dlss(const VkPresentInfoKHR* info) {
         g_generating_now = on;
         static int said = 0;
         if (said++ < 24)
-            host_log("framegen: DLSS: generation %s at flip %llu, frame %llu", on ? "on" : "off", static_cast<unsigned long long>(hle_video_flip_count()),
+            dlssg::note("generation %s at flip %llu, frame %llu", on ? "on" : "off", static_cast<unsigned long long>(hle_video_flip_count()),
                      static_cast<unsigned long long>(g_present_id));
     }
     VkResult r;
@@ -632,10 +639,16 @@ VkResult present_dlss(const VkPresentInfoKHR* info) {
     g_present_ready = false;
     g_presents_made.fetch_add(1, std::memory_order_relaxed);
     const std::uint64_t shown = dlssg::shown();
+    // Against every frame the game made, those the presenter left out among
+    // them: what the counter shows in brackets is what the display was given.
+    static std::uint64_t flips60 = 0, flips600 = 0;
+    const std::uint64_t flips = hle_video_flip_count();
     if (++g_count_ours % 60 == 0) {
-        if (g_count_base60 && shown > g_count_base60)
-            g_shown_per_frame.store(static_cast<float>(shown - g_count_base60) / 60.0f, std::memory_order_relaxed);
+        if (g_count_base60 && shown > g_count_base60 && flips > flips60)
+            g_shown_per_frame.store(static_cast<float>(static_cast<double>(shown - g_count_base60) / static_cast<double>(flips - flips60)),
+                                    std::memory_order_relaxed);
         g_count_base60 = shown ? shown : 1;
+        flips60 = flips;
     }
     if (g_count_ours % 600 == 0) {
         static std::uint64_t blanks = 0;
@@ -643,9 +656,10 @@ VkResult present_dlss(const VkPresentInfoKHR* info) {
         const auto now = std::chrono::steady_clock::now();
         const std::uint64_t seen = host_display_refreshes();
         const double s = std::chrono::duration<double>(now - since).count();
-        host_log("framegen: DLSS: %llu pictures shown for the last 600 of the game's frames: %.1f a second for %.1f, the display at %.1f refreshes a second",
-                 static_cast<unsigned long long>(shown - g_count_base), static_cast<double>(shown - g_count_base) / s, 600.0 / s,
-                 static_cast<double>(seen - blanks) / s);
+        dlssg::note("%llu pictures shown for 600 frames of the %llu the game made: %.1f a second for %.1f, the display at %.1f refreshes a second, %.2f ms off even",
+                 static_cast<unsigned long long>(shown - g_count_base), static_cast<unsigned long long>(flips - flips600),
+                 static_cast<double>(shown - g_count_base) / s, static_cast<double>(flips - flips600) / s, static_cast<double>(seen - blanks) / s, host_display_refresh_off_ms());
+        flips600 = flips;
         blanks = seen;
         since = now;
         g_count_base = shown;

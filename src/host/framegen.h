@@ -50,7 +50,7 @@ bool framegen_wanted();
 // compute) for its own work, and the frame generation context for it. False:
 // nothing made, the presenter makes its own.
 bool framegen_create_swapchain(VkPhysicalDevice phys, VkDevice device, const VkSwapchainCreateInfoKHR& sci, VkQueue game_queue,
-                               std::uint32_t family, std::uint32_t async_family, void* const fg_queues[3], VkSwapchainKHR* out);
+                               std::uint32_t family, std::uint32_t async_family, void* const fg_queues[4], VkSwapchainKHR* out);
 // Its swapchain is the presenter's now.
 bool framegen_active();
 // It paces its pictures itself (DLSS's, host/framegen_dlss.cpp): the presenter hands each frame over as it is drawn.

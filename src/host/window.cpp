@@ -18,6 +18,7 @@
 #include "hle/modules.h"
 #include "host/bindings.h"
 #include "host/framegen.h"
+#include "host/framegen_dlss.h"
 #include "host/gpu_search.h"
 #include "host/options.h"
 #include "host/settings.h"
@@ -395,7 +396,7 @@ struct Presenter {
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;          // the renderer's: under host_gpu_lock
     VkQueue present_queue = VK_NULL_HANDLE;  // this thread's own, when the device has one
-    void* fg_queues[3] = {};                 // frame generation's three (host/gpu.h), null without them
+    void* fg_queues[4] = {};                 // frame generation's three (host/gpu.h), null without them
     std::uint32_t family = 0;
     std::uint32_t fg_async_family = 0;  // fg_queues[2]'s (host/gpu.h)
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
@@ -792,7 +793,10 @@ unsigned present_copies(bool own_queue) {
     }();
     const bool by_fence = g_acquire_fence && g_vk.acquire_fence;
     return present_slots::count(static_cast<unsigned>(g_vk.images.size()), asked,
-                                framegen_active() || !by_fence || own_queue);
+                                // (DLSS's takes several, each frame's inputs its own: with one at a time the thread slept
+                                // until the copy had run, with the card full a frame or two on, and the game's frames
+                                // meanwhile were left out: 120 made, 98 shown twice over, the display at 197 Hz, 2026-12-29.)
+                                own_queue || (!framegen_paces() && (framegen_active() || !by_fence)));
 }
 
 // The newest frame the game has flipped and the presenting thread has not taken.
@@ -1060,7 +1064,7 @@ bool present_slot_begin(bool try_only) {
     g_vk.copy_own = own;
     const unsigned most = present_copies(own);
     g_held.most = std::min(most, present_turns::most_held(static_cast<unsigned>(g_vk.images.size()), g_vk.least_images));
-    g_held.on = g_present_later > 0 && !own && g_held.most > 1;
+    g_held.on = g_present_later > 0 && !own && g_held.most > 1 && !framegen_paces();  // (DLSS's waits for the copies itself)
     g_copies_ahead.store(g_held.on, std::memory_order_relaxed);
     while (g_vk.n_under_way && present_copy_finish(!try_only && g_vk.n_under_way >= most)) {}
     if (g_vk.n_under_way >= most || g_present_quit) return false;
@@ -1753,7 +1757,7 @@ bool vk_start() {
     g_vk.device = static_cast<VkDevice>(h.device);
     g_vk.queue = static_cast<VkQueue>(h.queue);
     g_vk.present_queue = static_cast<VkQueue>(h.present_queue);
-    for (int i = 0; i < 3; ++i) g_vk.fg_queues[i] = h.fg_queues[i];
+    for (int i = 0; i < 4; ++i) g_vk.fg_queues[i] = h.fg_queues[i];
     g_vk.family = h.family;
     g_vk.fg_async_family = h.fg_async_family;
     g_vk.latest_ready = h.fifo_latest_ready;
@@ -1964,6 +1968,7 @@ const bool g_present_pace = !present_env_off("BBHOST_PRESENT_PACE");
 // open) the grid is not locked.
 std::atomic<std::int64_t> g_vblank_us{0};      // steady clock
 std::atomic<std::int64_t> g_vblank_period_ns{0};  // averaged; 0 until measured
+std::atomic<std::int64_t> g_vblank_off_ns{0};     // how far a refresh is from that on average: pictures unevenly long on the screen
 std::atomic<std::uint64_t> g_vblank_count{0};     // the refreshes seen, for a rate over any stretch
 // The blanks seen coming further apart than the display's rate says (8% or
 // more, averaged): a FreeSync, G-Sync or VRR display waiting for frames.
@@ -2047,6 +2052,9 @@ void vblank_watch() {
             // A missed blank (twice the period or more) is not a period.
             if (period == 0.0) period = d;
             else if (d < period * 1.5) period += (d - period) * 0.02;
+            static double off = 0.0;
+            if (d < period * 3.0) off += (std::fabs(d - period) - off) * 0.01;
+            g_vblank_off_ns.store(static_cast<std::int64_t>(off), std::memory_order_relaxed);
             if (++n > 60) g_vblank_period_ns.store(static_cast<std::int64_t>(period), std::memory_order_relaxed);
             if (n > 120 && (n & 31) == 0 && !g_vrr_seen.load(std::memory_order_relaxed)) {
                 const float hz = host_display_refresh_hz();
@@ -2301,17 +2309,19 @@ Copied present_copy(Picture& pic, bool try_only) {
     // the GPU has waited on its semaphore: BBHOST_PRESENT_ACQUIRE_FENCE=0).
     // AMD's frame generation swapchain is acquired as its sample does, with a
     // semaphore.
-    bool by_fence = false;
+    bool by_fence = false, ours = false;
     VkSemaphore acquire_sem = VK_NULL_HANDLE;
     VkFence acquire_fence = VK_NULL_HANDLE;
     const auto acquire_way = [&] {
-        by_fence = g_acquire_fence && g_vk.acquire_fence && !framegen_active();
+        // DLSS's gives an image of its own that nothing uses any more: there is nothing to wait for.
+        ours = framegen_paces();
+        by_fence = ours || (g_acquire_fence && g_vk.acquire_fence && !framegen_active());
         acquire_sem = by_fence ? VK_NULL_HANDLE : g_vk.acquire_sem;
-        acquire_fence = by_fence ? g_vk.acquire_fence : VK_NULL_HANDLE;
+        acquire_fence = by_fence && !ours ? g_vk.acquire_fence : VK_NULL_HANDLE;
     };
     acquire_way();
     const bool in_hand = g_vk.in_hand;  // (by_fence: only then is one kept)
-    if (by_fence && !in_hand) vkResetFences(g_vk.device, 1, &g_vk.acquire_fence);
+    if (by_fence && !ours && !in_hand) vkResetFences(g_vk.device, 1, &g_vk.acquire_fence);
     std::uint32_t idx = g_vk.in_hand_idx;
     // A bounded wait: a window nobody sees gets no frame callbacks on Wayland
     // (a Steam Deck's blanked screen, a minimized window), and an acquire
@@ -2330,7 +2340,7 @@ Copied present_copy(Picture& pic, bool try_only) {
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return Copied::kNotYet;
     } else {
         slow_calls::Scope timed(kAcquireSite);
-        r = by_fence ? image.acquire(&idx)
+        r = by_fence && !ours ? image.acquire(&idx)
                      : (framegen_active() ? framegen_acquire : vkAcquireNextImageKHR)(g_vk.device, g_vk.swapchain, kAcquireMost, acquire_sem,
                                                                                       acquire_fence, &idx);
     }
@@ -2365,7 +2375,7 @@ Copied present_copy(Picture& pic, bool try_only) {
         }
         acquire_way();
         image.begin();
-        if (by_fence) vkResetFences(g_vk.device, 1, &g_vk.acquire_fence);
+        if (by_fence && !ours) vkResetFences(g_vk.device, 1, &g_vk.acquire_fence);
         slow_calls::Scope timed(kAcquireAgainSite);
         // Bounded as the first acquire is (100 ms): unbounded, a swapchain that
         // gave no image held the presenter - and the picture - for good.
@@ -2388,7 +2398,7 @@ Copied present_copy(Picture& pic, bool try_only) {
         } else if (!present_card_waits_now()) {
             return Copied::kNotYet;
         }
-    } else if (by_fence) {
+    } else if (by_fence && !ours) {
         // Until the display lets go of the image. With FIFO and frames queued
         // that is a vblank away; this thread sleeps through it, and the
         // renderer's queue never waits for the display.
@@ -3667,11 +3677,21 @@ void apply_window_mode(int mode) {
         const SDL_DisplayMode* desk = d ? SDL_GetDesktopDisplayMode(d) : nullptr;
         SDL_DisplayMode m{};
         const int w = g_mode_w.load(), h = g_mode_h.load();
-        if (desk && w > 0 && h > 0 && SDL_GetClosestFullscreenDisplayMode(d, w, h, desk->refresh_rate, false, &m)) {
+        const bool found = desk && w > 0 && h > 0 && SDL_GetClosestFullscreenDisplayMode(d, w, h, desk->refresh_rate, false, &m);
+        // The desktop's own mode is no change to the display: the window covers
+        // it as Borderless's does. Asked of SDL as a mode, it minimized the
+        // window at each Alt+Tab and set the mode again after, and after a few
+        // of those NVIDIA's driver kept its Background Application Max Frame
+        // Rate (80 there) on with the game in front, frame generation or not
+        // (2026-12-29). Left as it is, each return was at full rate again.
+        if (found && m.w == desk->w && m.h == desk->h && std::fabs(m.refresh_rate - desk->refresh_rate) < 0.5f) {
+            SDL_SetWindowFullscreenMode(g_window, nullptr);
+            host_log("window: fullscreen, %dx%d at %.2f Hz, the desktop's own mode: the display is not switched", m.w, m.h, m.refresh_rate);
+        } else if (found) {
             SDL_SetWindowFullscreenMode(g_window, &m);
             host_log("window: fullscreen, %dx%d at %.2f Hz", m.w, m.h, m.refresh_rate);
         } else {
-            SDL_SetWindowFullscreenMode(g_window, desk);
+            SDL_SetWindowFullscreenMode(g_window, nullptr);
             host_log("window: fullscreen at the desktop's mode (none is %dx%d or larger)", w, h);
         }
     } else {
@@ -3764,6 +3784,8 @@ std::atomic<bool> g_shell_started{false};
 std::atomic<float> g_desktop_hz_at_start{0.0f};
 }  // namespace
 
+std::int64_t host_display_last_refresh_us() { return g_vblank_us.load(std::memory_order_relaxed); }
+double host_display_refresh_off_ms() { return static_cast<double>(g_vblank_off_ns.load(std::memory_order_relaxed)) * 1e-6; }
 std::uint64_t host_display_refreshes() { return g_vblank_count.load(std::memory_order_relaxed); }
 bool host_display_vrr_seen() { return g_vrr_seen.load(std::memory_order_relaxed); }
 
@@ -4220,6 +4242,7 @@ bool host_window_pump() {
             case SDL_EVENT_WINDOW_FOCUS_LOST: {
                 host_log("window: keyboard focus %s%s", e.type == SDL_EVENT_WINDOW_FOCUS_GAINED ? "gained" : "lost",
                          presenter_in_call().c_str());
+                if (dlssg::chosen()) dlssg::note("keyboard focus %s", e.type == SDL_EVENT_WINDOW_FOCUS_GAINED ? "gained" : "lost");
                 // SDL restarted text input with the focus, and the IME with it.
                 std::lock_guard<std::mutex> lock(g_text_mu);
                 if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && g_text_on) ime_off_for_ascii_locked();

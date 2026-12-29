@@ -6653,11 +6653,40 @@ bool start_locked() {
         return !(e && e[0] == '0');
     }();
     VkDeviceQueueCreateInfo qcis[3] = {qci, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}, {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+    dlssg::prepare(g.vendor_id);  // before NGX starts, with the bridge below
+#if defined(VK_NV_present_metering)
+    // The driver spacing DLSS Frame Generation's pictures itself (host/framegen_dlss.cpp).
+    VkPhysicalDevicePresentMeteringFeaturesNV fmeter{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_METERING_FEATURES_NV};
+    if (dlssg::chosen() && g_want_present) {
+        std::uint32_t ne = 0;
+        vkEnumerateDeviceExtensionProperties(g.phys, nullptr, &ne, nullptr);
+        std::vector<VkExtensionProperties> have(ne);
+        vkEnumerateDeviceExtensionProperties(g.phys, nullptr, &ne, have.data());
+        for (const VkExtensionProperties& x : have) {
+            if (std::strcmp(x.extensionName, VK_NV_PRESENT_METERING_EXTENSION_NAME) != 0) continue;
+            VkPhysicalDeviceFeatures2 ask{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fmeter};
+            vkGetPhysicalDeviceFeatures2(g.phys, &ask);
+            if (!fmeter.presentMetering) break;
+            dext.push_back(VK_NV_PRESENT_METERING_EXTENSION_NAME);
+            fmeter.pNext = f13.pNext;
+            f13.pNext = &fmeter;
+            dlssg::metering_on();
+            break;
+        }
+    }
+#endif
+    bool fg_show_own = false;
     const bool fg_async_own = fg_compute && qci.queueCount == 5 && g.compute_family != UINT32_MAX;
     std::uint32_t nqci = 1;
     if (fg_async_own) {
         qcis[nqci].queueFamilyIndex = g.compute_family;
-        qcis[nqci].queueCount = 1;
+        // A second for DLSS Frame Generation, which shows its pictures from it (host/framegen_dlss.cpp).
+        std::uint32_t nf = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(g.phys, &nf, nullptr);
+        std::vector<VkQueueFamilyProperties> families(nf);
+        vkGetPhysicalDeviceQueueFamilyProperties(g.phys, &nf, families.data());
+        fg_show_own = dlssg::chosen() && g.compute_family < nf && families[g.compute_family].queueCount >= 2;
+        qcis[nqci].queueCount = fg_show_own ? 2 : 1;
         qcis[nqci++].pQueuePriorities = prio;
     }
     // The staged rings' copies on a transfer-only family's queue (rings_xfer_wanted).
@@ -6671,7 +6700,6 @@ bool start_locked() {
     dci.pQueueCreateInfos = qcis;
     dci.enabledExtensionCount = static_cast<std::uint32_t>(dext.size());
     dci.ppEnabledExtensionNames = dext.data();
-    dlssg::prepare(g.vendor_id);  // before NGX starts, with the bridge below
     VkResult dr = VK_SUCCESS;
     for (;;) {
         const VkDeviceCreateInfo* dci_use = upscaler_prepare_device(g.instance, g.phys, &dci);
@@ -6798,6 +6826,7 @@ bool start_locked() {
         g.fg_async_family = g.family;
         if (fg_async_own) {
             vkGetDeviceQueue(g.device, g.compute_family, 0, &g.fg_queues[2]);
+            if (fg_show_own) vkGetDeviceQueue(g.device, g.compute_family, 1, &g.fg_queues[3]);
             g.fg_async_family = g.compute_family;
         }
         host_log("gpu: frame generation's async work on %s", g.fg_async_family != g.family
@@ -12162,7 +12191,7 @@ GpuHandles host_gpu_handles() {
     h.device = g.device;
     h.queue = g.queue;
     h.present_queue = g.present_queue;
-    for (int i = 0; i < 3; ++i) h.fg_queues[i] = g.fg_queues[i];
+    for (int i = 0; i < 4; ++i) h.fg_queues[i] = g.fg_queues[i];
     h.family = g.family;
     h.fg_async_family = g.fg_async_family;
     h.fifo_latest_ready = g.fifo_latest_ready_ext != nullptr;

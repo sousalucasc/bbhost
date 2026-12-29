@@ -489,7 +489,7 @@ struct Gpu {
     std::uint32_t family = 0;
     VkQueue queue = VK_NULL_HANDLE;
     VkQueue present_queue = VK_NULL_HANDLE;  // the family's second queue, the presenter's own; null with one
-    VkQueue fg_queues[3] = {};  // queues 2-4 for frame generation's present, image acquire and async work; null under five
+    VkQueue fg_queues[4] = {};  // (the fourth: a second of the compute-only family, or null) queues 2-4 for frame generation's present, image acquire and async work; null under five
     std::uint32_t family_queues = 0;
     // A compute-only queue family (UINT32_MAX: none), and the family of
     // fg_queues[2], frame generation's async work: that one's queue when it
