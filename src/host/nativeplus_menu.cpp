@@ -160,7 +160,17 @@ void draw(bool setup, int windows_hdr) {
     ui::card_end();
     ImGui::Spacing();
 
-    ImGui::BeginDisabled(preset == 0);
+    // With no HDR picture nothing below does anything: the running game shown in SDR, or a start that will be.
+    const bool idle = setup ? !s.hdr.load() || windows_hdr == 0 : !on();
+    if (idle) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+                           "Tone mapping and the settings below need HDR output and Windows HDR on: in SDR they do nothing. In SDR, use "
+                           "Gamma on the PC Settings page for darker shadows.");
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+    }
+    ImGui::BeginDisabled(preset == 0 || idle);
     ui::card_begin("##hdr_tone", ImVec2(full, 0), "TONE MAPPING");
     static const char* tonemappers[] = {"Vanilla+", "PsychoV"};
     int tone = s.hdr_tonemapper.load() == kToneMapperPsychoV ? 1 : 0;

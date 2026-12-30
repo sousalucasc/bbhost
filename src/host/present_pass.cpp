@@ -7,6 +7,7 @@
 
 #include "host/present_slots.h"
 #include "host/present_spv.h"
+#include "host/settings.h"
 #include "log.h"
 
 namespace {
@@ -20,15 +21,19 @@ VkPipeline g_pipeline = VK_NULL_HANDLE;
 VkSampler g_sampler = VK_NULL_HANDLE;
 VkDescriptorPool g_pool = VK_NULL_HANDLE;
 // A set and a view for each picture whose copy can be under way (host/present_slots.h).
-VkDescriptorSet g_sets[present_slots::kMost] = {};
+// Twice: the frame's, then its HUD-less picture's (present_pass_hudless).
+constexpr std::uint32_t kViews = 2 * present_slots::kMost;
+VkDescriptorSet g_sets[kViews] = {};
 // The display image's view for this frame. Made each frame, as FSR's is: the
 // game's display images are render targets the renderer re-creates when the
 // picture's size changes, and a view kept across frames could outlive its
 // image (a handle the driver then hands to the next image made).
-VkImageView g_source_views[present_slots::kMost] = {};
+VkImageView g_source_views[kViews] = {};
 // The last source format asked about, and whether it filters linearly.
 VkFormat g_checked = VK_FORMAT_UNDEFINED;
 bool g_checked_ok = false;
+// The frame's curve (present_pass_power), read once as its pass begins: its HUD-less picture has the same.
+float g_power = 1.0f;
 
 VkShaderModule make_module(VkDevice device, const std::uint32_t* words, std::size_t count) {
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -49,12 +54,14 @@ bool build(VkDevice device) {
     dslci.pBindings = &b;
     if (vkCreateDescriptorSetLayout(device, &dslci, nullptr, &g_dsl) != VK_SUCCESS) return false;
 
-    VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float) * 4};
+    // The region's corners, then the curve.
+    const VkPushConstantRange pcr[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float) * 4},
+                                        {VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(float) * 4, sizeof(float)}};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.setLayoutCount = 1;
     plci.pSetLayouts = &g_dsl;
-    plci.pushConstantRangeCount = 1;
-    plci.pPushConstantRanges = &pcr;
+    plci.pushConstantRangeCount = 2;
+    plci.pPushConstantRanges = pcr;
     if (vkCreatePipelineLayout(device, &plci, nullptr, &g_layout) != VK_SUCCESS) return false;
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -64,17 +71,17 @@ bool build(VkDevice device) {
     sci.maxLod = 0.0f;
     if (vkCreateSampler(device, &sci, nullptr, &g_sampler) != VK_SUCCESS) return false;
 
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, present_slots::kMost};
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kViews};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = present_slots::kMost;
+    dpci.maxSets = kViews;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &ps;
     if (vkCreateDescriptorPool(device, &dpci, nullptr, &g_pool) != VK_SUCCESS) return false;
-    VkDescriptorSetLayout layouts[present_slots::kMost];
+    VkDescriptorSetLayout layouts[kViews];
     for (VkDescriptorSetLayout& l : layouts) l = g_dsl;
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dsai.descriptorPool = g_pool;
-    dsai.descriptorSetCount = present_slots::kMost;
+    dsai.descriptorSetCount = kViews;
     dsai.pSetLayouts = layouts;
     if (vkAllocateDescriptorSets(device, &dsai, g_sets) != VK_SUCCESS) return false;
 
@@ -149,7 +156,80 @@ bool source_filters(VkFormat format) {
     return g_checked_ok;
 }
 
+bool usable(const PresentSource& src) {
+    return src.image && src.width && src.height && src.w && src.h && source_filters(src.format);
+}
+
+// The view and the set of `at` made `src`'s. The last ones' commands are done
+// (the caller waited for the slot's fence).
+bool look_at(std::uint32_t at, const PresentSource* src) {
+    VkImageView& view = g_source_views[at];
+    if (view) {
+        vkDestroyImageView(g_device, view, nullptr);
+        view = VK_NULL_HANDLE;
+    }
+    if (!src) return true;
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = src->image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = src->format;  // the blit's conversions: an sRGB target decodes, as it did
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(g_device, &vci, nullptr, &view) != VK_SUCCESS) {
+        view = VK_NULL_HANDLE;
+        return false;
+    }
+    VkDescriptorImageInfo dii{g_sampler, view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = g_sets[at];
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &dii;
+    vkUpdateDescriptorSets(g_device, 1, &w, 0, nullptr);
+    return true;
+}
+
+void draw(VkCommandBuffer cmd, std::uint32_t at, VkRect2D shown, const PresentSource& src) {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &g_sets[at], 0, nullptr);
+    const VkViewport vp{static_cast<float>(shown.offset.x), static_cast<float>(shown.offset.y), static_cast<float>(shown.extent.width),
+                        static_cast<float>(shown.extent.height), 0.0f, 1.0f};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &shown);
+    const float iw = 1.0f / static_cast<float>(src.width), ih = 1.0f / static_cast<float>(src.height);
+    const float uv[4] = {static_cast<float>(src.x) * iw, static_cast<float>(src.y) * ih, static_cast<float>(src.x + src.w) * iw,
+                         static_cast<float>(src.y + src.h) * ih};
+    vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(uv), uv);
+    vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(uv), sizeof(g_power), &g_power);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+}
+
 }  // namespace
+
+float present_pass_power() { return host_settings_ref().display_gamma / 2.2f; }
+
+bool present_pass_hudless(VkCommandBuffer cmd, VkImageView dst_view, VkExtent2D extent, VkRect2D shown, const PresentSource& src) {
+    const std::uint32_t at = present_slots::kMost + static_cast<std::uint32_t>(present_slots::current);
+    if (!g_pipeline || !dst_view || !usable(src) || !look_at(at, &src)) return false;
+    VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER};  // by the renderer, in earlier submissions on this queue
+    written.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    written.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &written, 0, nullptr, 0, nullptr);
+    VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    att.imageView = dst_view;
+    att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.clearValue.color.float32[3] = 1.0f;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, extent};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &att;
+    vkCmdBeginRendering(cmd, &ri);
+    draw(cmd, at, shown, src);
+    vkCmdEndRendering(cmd);
+    return true;
+}
 
 bool present_pass_init(VkDevice device, VkPhysicalDevice phys, VkFormat colour_format) {
     if (g_pipeline != VK_NULL_HANDLE && g_format == colour_format && g_device == device) return true;
@@ -192,33 +272,10 @@ bool present_pass_ready() { return g_pipeline != VK_NULL_HANDLE; }
 bool present_pass_begin(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExtent2D extent, VkRect2D shown,
                         const PresentSource* src, const float clear[4]) {
     if (!g_pipeline || !dst_view) return false;
-    if (src && (!src->image || !src->width || !src->height || !src->w || !src->h || !source_filters(src->format))) return false;
-    // The slot's last view: its commands are done (the caller waited for the
-    // slot's fence).
-    VkImageView& view = g_source_views[present_slots::current];
-    const VkDescriptorSet set = g_sets[present_slots::current];
-    if (view) {
-        vkDestroyImageView(g_device, view, nullptr);
-        view = VK_NULL_HANDLE;
-    }
-    if (src) {
-        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vci.image = src->image;
-        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vci.format = src->format;  // the blit's conversions: an sRGB target decodes, as it did
-        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        if (vkCreateImageView(g_device, &vci, nullptr, &view) != VK_SUCCESS) {
-            view = VK_NULL_HANDLE;
-            return false;
-        }
-        VkDescriptorImageInfo dii{g_sampler, view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstSet = set;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        w.pImageInfo = &dii;
-        vkUpdateDescriptorSets(g_device, 1, &w, 0, nullptr);
-    }
+    if (src && !usable(*src)) return false;
+    const auto at = static_cast<std::uint32_t>(present_slots::current);
+    if (!look_at(at, src)) return false;
+    g_power = present_pass_power();
     // The renderer's writes to the display image are in earlier submissions
     // on this queue; submission order alone does not make them visible to
     // this read. The swapchain image's old contents are not wanted: from
@@ -255,19 +312,7 @@ bool present_pass_begin(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, 
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &att;
     vkCmdBeginRendering(cmd, &ri);
-    if (src) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &set, 0, nullptr);
-        const VkViewport vp{static_cast<float>(shown.offset.x), static_cast<float>(shown.offset.y), static_cast<float>(shown.extent.width),
-                            static_cast<float>(shown.extent.height), 0.0f, 1.0f};
-        vkCmdSetViewport(cmd, 0, 1, &vp);
-        vkCmdSetScissor(cmd, 0, 1, &shown);
-        const float iw = 1.0f / static_cast<float>(src->width), ih = 1.0f / static_cast<float>(src->height);
-        const float uv[4] = {static_cast<float>(src->x) * iw, static_cast<float>(src->y) * ih, static_cast<float>(src->x + src->w) * iw,
-                             static_cast<float>(src->y + src->h) * ih};
-        vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(uv), uv);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
-    }
+    if (src) draw(cmd, at, shown, *src);
     return true;
 }
 

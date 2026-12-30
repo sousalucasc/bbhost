@@ -33,6 +33,15 @@ struct PresentSource {
     std::uint32_t x = 0, y = 0, w = 0, h = 0;  // the region
 };
 
+// The Gamma setting's curve: what the picture's values, 0 to 1, are raised to.
+// The game's picture goes out as it is, and a display shows it by its own
+// gamma: a monitor's 2.2 has lighter shadows than a television's 2.4, which the
+// game was made on. At 2.4 each value goes to the 2.4 / 2.2, which is what the
+// television shows on the monitor; black and white stay. 1: as it is. The
+// overlay and the menus are drawn after it, and a Native+ HDR frame has its own
+// grading: neither has it.
+float present_pass_power();
+
 // Records the layout change of `dst` (from UNDEFINED, ordered after
 // COLOR_ATTACHMENT_OUTPUT, the stage the acquire is waited at), begins a
 // rendering over `dst_view` that clears to `clear` unless `shown` covers the
@@ -44,5 +53,12 @@ struct PresentSource {
 // reused here.
 bool present_pass_begin(VkCommandBuffer cmd, VkImage dst, VkImageView dst_view, VkExtent2D extent, VkRect2D shown,
                         const PresentSource* src, const float clear[4]);
+// The frame's HUD-less picture for frame generation, by the same curve: `src`
+// into `shown` of `dst_view`, black around it, in a rendering of its own. The
+// generation takes what differs between the two for the HUD: with the curve on
+// the frame alone that was the whole picture. `dst` is in
+// COLOR_ATTACHMENT_OPTIMAL and stays there (framegen_frame_begin, _end). Once a
+// slot; false with nothing recorded.
+bool present_pass_hudless(VkCommandBuffer cmd, VkImageView dst_view, VkExtent2D extent, VkRect2D shown, const PresentSource& src);
 // Ends the rendering and moves `dst` to PRESENT_SRC_KHR.
 void present_pass_end(VkCommandBuffer cmd, VkImage dst);

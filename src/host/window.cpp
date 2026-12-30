@@ -2601,7 +2601,8 @@ Copied present_copy(Picture& pic, bool try_only) {
             src.y = std::min(src_y, ih);
             src.w = src_w && src.x + src_w <= iw ? src_w : iw - src.x;
             src.h = src_h && src.y + src_h <= ih ? src_h : ih - src.y;
-            magnified = src.w <= shown.extent.width && src.h <= shown.extent.height &&
+            // With Gamma set it is drawn here too, stretched: FSR's passes have no curve.
+            magnified = present_pass_power() == 1.0f && src.w <= shown.extent.width && src.h <= shown.extent.height &&
                         (src.w < shown.extent.width || src.h < shown.extent.height);
         }
         if (!magnified) {
@@ -2615,7 +2616,21 @@ Copied present_copy(Picture& pic, bool try_only) {
                 // The menus (F9, F10) over everything else (host/ingame_menu.h).
                 const bool menu = ingame_menu_record_in_pass(g_vk.cmd, g_vk.extent);
                 present_pass_end(g_vk.cmd, g_vk.images[idx]);
-                if (have && framegen_active())
+                FramegenHudless fh;
+                if (have && framegen_active() && present_pass_power() != 1.0f) {
+                    if (framegen_frame_begin(g_vk.cmd, display_va, src.x, src.y, src.w, src.h, fh)) {
+                        PresentSource copy;
+                        copy.image = fh.copy;
+                        copy.format = fh.copy_format;
+                        copy.width = fh.copy_w;
+                        copy.height = fh.copy_h;
+                        copy.x = fh.x;
+                        copy.y = fh.y;
+                        copy.w = fh.w;
+                        copy.h = fh.h;
+                        if (present_pass_hudless(g_vk.cmd, fh.target_view, fh.extent, shown, copy)) framegen_frame_end(g_vk.cmd);
+                    }
+                } else if (have && framegen_active())
                     framegen_frame(g_vk.cmd, display_va, shown.offset, shown.extent, static_cast<std::int32_t>(src.x),
                                    static_cast<std::int32_t>(src.y), src.w, src.h, false);
                 recorded = true;

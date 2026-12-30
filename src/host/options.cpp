@@ -151,6 +151,7 @@ enum SettingId {
     kShadowResolution,
     kAoStrength,
     kSaturation,
+    kDisplayGamma,
     kFog,
     kModelDetail,
     kDistantCharacters,
@@ -549,6 +550,12 @@ Setting g_set[kSettingCount] = {
      "How dark ambient occlusion makes corners and contact. 50 is the game's own.", false},
     {"saturation", "Saturation", hundred(), 50,
      "Colour. 50 is the game's own; 0 is black and white.", false},
+    // The presenter's curve over the finished picture (host/present_pass.h).
+    {"display_gamma", "Gamma", {"2.2", "2.3", "2.4", "2.5", "2.6", "2.7", "2.8"}, 0,
+     "How dark the shadows are. 2.2 leaves the picture as the game makes it. The game was made on televisions, whose shadows are "
+     "darker (2.4) than a PC monitor's: higher takes the washed out look off dark places. Black and white do not change. Keep the "
+     "game's own Brightness at 5. Changes at once. With HDR output on, the HDR page's settings do this instead.",
+     false},
     // The fog table's opacities (engine/graphics_patch.cpp): 10 the area's own.
     {"fog", "Fog", hundred(), 100,
      "How thick distance and height fog are. 100 is the game's own; 0 clears it.", false},
@@ -982,6 +989,7 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kLightShafts},
     {Row::Option, nullptr, kBloom},
     {Row::Option, nullptr, kSaturation},
+    {Row::Option, nullptr, kDisplayGamma},
     {Row::Option, nullptr, kFog},
     {Row::Section, "CAMERA"},
     {Row::Option, nullptr, kFov},
@@ -1785,6 +1793,10 @@ void rebuild_settings() {
     h.skin_lighting = on_of(kSkinLighting);
     h.bloom = static_cast<float>(index_of(kBloom)) / 100.0f;
     h.saturation = static_cast<float>(index_of(kSaturation)) / 50.0f;  // 50 the area's own
+    {
+        static constexpr float kGammas[] = {2.2f, 2.3f, 2.4f, 2.5f, 2.6f, 2.7f, 2.8f};
+        h.display_gamma = kGammas[std::clamp(index_of(kDisplayGamma), 0, 6)];
+    }
     h.fog = static_cast<float>(index_of(kFog)) / 100.0f;
     h.ao_strength = static_cast<float>(index_of(kAoStrength)) / 50.0f;
     h.shadow_scale = 1.0f + 0.2f * static_cast<float>(index_of(kShadowDistance));

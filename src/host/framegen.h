@@ -147,6 +147,8 @@ struct FramegenHudless {
     VkImageView target_view = VK_NULL_HANDLE;
     VkExtent2D extent{};
 };
+// And for an SDR frame the presenter's pass drew by the Gamma setting's curve
+// (present_pass_hudless).
 bool framegen_frame_begin(VkCommandBuffer cmd, std::uint64_t display_va, std::uint32_t src_x, std::uint32_t src_y, std::uint32_t src_w,
                           std::uint32_t src_h, FramegenHudless& out);
 void framegen_frame_end(VkCommandBuffer cmd);

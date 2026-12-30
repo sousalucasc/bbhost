@@ -237,11 +237,11 @@ bool load() {
 
 // What the swapchain-sized HUD-less image is made for: a blit's destination,
 // AMD's read and its copy (each generation ends by keeping this frame's
-// picture as the next one's previous), and for an HDR swapchain Native+'s
-// pass's attachment.
+// picture as the next one's previous), and the attachment of the pass that
+// draws it: Native+'s for an HDR swapchain, the presenter's with Gamma set.
 VkImageUsageFlags sc_hudless_usage() {
     return VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-           (g_sc_hdr ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
+           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 }
 
 // One swapchain-sized HUD-less image, device-local, into g_sc_hudless and its
@@ -282,7 +282,7 @@ bool make_sc_hudless_one() {
         g_sc_hudless_mem = VK_NULL_HANDLE;
         return false;
     }
-    if (g_sc_hdr || g_dlss) {
+    {
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = g_sc_hudless;
         vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -1031,7 +1031,7 @@ void framegen_frame(VkCommandBuffer cmd, std::uint64_t display_va, VkOffset2D ds
 bool framegen_frame_begin(VkCommandBuffer cmd, std::uint64_t display_va, std::uint32_t src_x, std::uint32_t src_y, std::uint32_t src_w,
                           std::uint32_t src_h, FramegenHudless& out) {
     g_present_ready = false;
-    if (!g_sc_hudless_view || !g_sc_hdr) return false;  // an SDR swapchain's picture is blitted (framegen_frame)
+    if (!g_sc_hudless_view) return false;
     // BBHOST_FG_HDR=0: no HUD-less picture for an HDR frame, so none is one to
     // generate after - every frame the game's, as before this was drawn (the
     // A/B for a generated HDR frame that looks wrong).
@@ -1041,7 +1041,7 @@ bool framegen_frame_begin(VkCommandBuffer cmd, std::uint64_t display_va, std::ui
         if (o) host_log("framegen: BBHOST_FG_HDR=0 - no frames generated in HDR: each presented as it is");
         return o;
     }();
-    if (off) return false;
+    if (off && g_sc_hdr) return false;
     Hudless h;
     if (!take_hudless(display_va, h)) return false;
     // The region as framegen_frame takes it: the rectangles are the display
@@ -1075,8 +1075,8 @@ bool framegen_frame_begin(VkCommandBuffer cmd, std::uint64_t display_va, std::ui
                          &b);
     static bool told = false;
     if (!told)
-        host_log("framegen: an HDR frame's HUD-less picture is drawn by Native+'s pass, as the frame is (%ux%u of the %ux%u copy to %ux%u)",
-                 out.w, out.h, h.w, h.h, g_sc_extent.width, g_sc_extent.height);
+        host_log("framegen: the frame's HUD-less picture is drawn by %s, as the frame is (%ux%u of the %ux%u copy to %ux%u)",
+                 g_sc_hdr ? "Native+'s pass" : "the presenter's pass, for its Gamma", out.w, out.h, h.w, h.h, g_sc_extent.width, g_sc_extent.height);
     told = true;
     return true;
 }

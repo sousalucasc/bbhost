@@ -106,6 +106,7 @@ struct HostSettings {
     bool skin_lighting = true;  // the light on skin spread under it (the renderer's SSS)
     float bloom = 1.0f;         // 1.0 the area's own glare, 0 none
     float saturation = 1.0f;    // 1.0 the area's own, 0 black and white, 2 twice
+    float display_gamma = 2.2f; // the Gamma setting: the finished picture shown as a display of this gamma shows it (host/present_pass.h); 2.2 as it is
     float fog = 1.0f;           // 1.0 the area's own opacities, 0 clear
     float ao_strength = 1.0f;   // 1.0 the area's own, 0 none, 2 twice
     int lod_bias = 0;           // the game's model detail bias: -2 finest always, 0 its own, 2 coarsest
